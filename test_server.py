@@ -98,7 +98,7 @@ def test_flow(web):
     print("dĺžka access tokenu:", len(t["access_token"]))
     assert rpc(web, t["refresh_token"], "tools/list", {}).status_code == 401
     tools = rpc(web, t["access_token"], "tools/list", {}).json()["result"]["tools"]
-    assert len(tools) == 14
+    assert len(tools) == 15
     r = rpc(web, t["access_token"], "tools/call", {"name": "denny_suhrn", "arguments": {"den": "2026-12-25"}}).json()
     assert '"totalSteps":1234' in r["result"]["content"][0]["text"]
 
@@ -133,3 +133,28 @@ def test_thin():
     big = {"a": [[i, i] for i in range(20000)]}
     text = server.out(big)
     assert len(text) <= server.MAX_CHARS and "zriedené" in text
+
+
+def test_history(web, monkeypatch):
+    acts = [{"activityId": i, "startTimeLocal": f"{2020 + i % 3}-05-01 10:00:00", "distance": 10000.0 + i,
+             "duration": 3600.0, "elevationGain": None, "activityType": {"typeKey": "running"}} for i in range(1200)]
+    monkeypatch.setattr(Garmin, "get_activities", lambda self, start, limit: acts[start:start + limit])
+    monkeypatch.setattr(Garmin, "get_activities_by_date", lambda self, *a: acts[:120])
+    _, t = connect(web)
+
+    def tool(name, **args):
+        r = rpc(web, t["access_token"], "tools/call", {"name": name, "arguments": args}).json()["result"]
+        return r, r["content"][0]["text"]
+
+    h = json.loads(tool("prehlad_historie")[1])
+    assert h["pocet"] == 1200 and list(h["obdobia"]) == ["2020", "2021", "2022"]
+    s = h["obdobia"]["2022"]["running"]
+    assert s["pocet"] == 400 and s["hodiny"] == 400 and s["najdlhsia_id"] == 1199
+    assert json.loads(tool("prehlad_historie", od_roku=2021, do_roku=2021)[1])["pocet"] == 400
+    seen = []
+    for p in (1, 2, 3):
+        d = json.loads(tool("aktivity", od="2020-01-01", do="2020-12-31", strana=p)[1])
+        assert d["pocet"] == 120 and d["pocet_stran"] == 3
+        seen += [a["activityId"] for a in d["aktivity"]]
+    assert seen == list(range(120))
+    assert tool("aktivity", od="2020-01-01", do="2020-12-31", strana=4)[0]["isError"]

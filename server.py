@@ -362,6 +362,9 @@ WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world
 DELETE = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True)
 
 MAX_CHARS = 40_000
+PAGE_SIZE = 50
+HISTORY_BATCH = 500
+MAX_HISTORY = 20_000
 _clients: OrderedDict[str, Garmin] = OrderedDict()
 
 Day = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$", description="Dátum YYYY-MM-DD")]
@@ -456,14 +459,69 @@ def aktivity(
     do: Day,
     typ: Literal["running", "cycling", "swimming", "walking", "hiking", "fitness_equipment", "multi_sport", "other"]
     | None = None,
+    strana: Annotated[int, Field(ge=1)] = 1,
 ) -> str:
-    """Zoznam aktivít (tréningov) za obdobie, najviac 366 dní. Vzdialenosť je v metroch, čas v sekundách, rýchlosť v m/s."""
+    """Zoznam aktivít (tréningov) za obdobie, najviac 366 dní, od najnovšej, po 50 na stranu.
+    Ak je pocet_stran viac ako 1, načítaj aj ďalšie strany. Na dlhé obdobia použi najprv prehlad_historie.
+    Vzdialenosť je v metroch, čas v sekundách, rýchlosť v m/s."""
     days(od, do, 366)
     items = call(garmin().get_activities_by_date, od, do, typ)
     rows = [
         {"typ": (a.get("activityType") or {}).get("typeKey"), **{k: a.get(k) for k in ACTIVITY_FIELDS}} for a in items
     ]
-    return out({"pocet": len(rows), "aktivity": rows})
+    pages = max(1, -(-len(rows) // PAGE_SIZE))
+    if strana > pages:
+        raise ToolError(f"Toto obdobie má len {pages} strán.")
+    shown = rows[(strana - 1) * PAGE_SIZE : strana * PAGE_SIZE]
+    return out({"pocet": len(rows), "strana": strana, "pocet_stran": pages, "aktivity": shown})
+
+
+@mcp.tool(annotations=READ)
+def prehlad_historie(
+    od_roku: Annotated[int, Field(ge=1990, le=2100)] | None = None,
+    do_roku: Annotated[int, Field(ge=1990, le=2100)] | None = None,
+    po: Literal["rok", "mesiac"] = "rok",
+) -> str:
+    """Súhrn celej histórie aktivít po rokoch alebo mesiacoch a športoch: počet, km, hodiny, nastúpané metre
+    a najdlhšia aktivita. Bez rokov zahrnie všetko od prvej aktivity. Pri mesiacoch zvoľ radšej 1 až 3 roky."""
+    g = garmin()
+    items: dict[Any, dict[str, Any]] = {}
+    start = 0
+    # Koniec je až prázdna strana: Garmin môže vrátiť menej položiek, než sme žiadali.
+    while batch := call(g.get_activities, start, HISTORY_BATCH):
+        items.update((a["activityId"], a) for a in batch)
+        start += len(batch)
+        if start > MAX_HISTORY:
+            raise ToolError("História je príliš dlhá na jeden súhrn.")
+    groups: dict[str, dict[str, dict[str, Any]]] = {}
+    dates = []
+    for a in items.values():
+        day = str(a.get("startTimeLocal") or "")[:10]
+        if not day or (od_roku and int(day[:4]) < od_roku) or (do_roku and int(day[:4]) > do_roku):
+            continue
+        dates.append(day)
+        sport = (a.get("activityType") or {}).get("typeKey") or "unknown"
+        s = groups.setdefault(day[: 4 if po == "rok" else 7], {}).setdefault(
+            sport, {"pocet": 0, "km": 0.0, "hodiny": 0.0, "nastupane_m": 0.0, "najdlhsia_km": 0.0}
+        )
+        km = (a.get("distance") or 0) / 1000
+        s["pocet"] += 1
+        s["km"] += km
+        s["hodiny"] += (a.get("duration") or 0) / 3600
+        s["nastupane_m"] += a.get("elevationGain") or 0
+        if km > s["najdlhsia_km"]:
+            s.update(najdlhsia_km=km, najdlhsia_id=a["activityId"], najdlhsia_den=day)
+    for sports in groups.values():
+        for s in sports.values():
+            s.update({k: round(v, 1) for k, v in s.items() if isinstance(v, float)})
+    return out(
+        {
+            "pocet": len(dates),
+            "prva": min(dates, default=None),
+            "posledna": max(dates, default=None),
+            "obdobia": {k: groups[k] for k in sorted(groups)},
+        }
+    )
 
 
 @mcp.tool(annotations=READ)
