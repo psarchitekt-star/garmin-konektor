@@ -8,6 +8,8 @@ services:
     startCommand: python server.py
     healthCheckPath: /
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.5
       - key: SECRET_KEY
         generateValue: true
       - key: ALLOWED_EMAIL
